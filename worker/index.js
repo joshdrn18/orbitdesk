@@ -1,8 +1,8 @@
-const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers } });
+import { allowedOrigin, guardWrite, readBoundedJson, constantTimeEqual, takeRateLimit, RequestError } from "./security.js";
+const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options":"nosniff", "referrer-policy":"no-referrer", ...headers } });
 const corsHeaders = (request, env) => {
   const origin = request.headers.get("Origin");
-  const allowed = env.SITE_ORIGIN ? env.SITE_ORIGIN.split(",").map(x => x.trim()) : [];
-  if (!origin || (allowed.length && !allowed.includes(origin))) return {};
+  if (!origin || !allowedOrigin(request,env)) return {};
   return { "access-control-allow-origin": origin, "access-control-allow-credentials": "true", "vary": "Origin" };
 };
 const enc = new TextEncoder();
@@ -66,8 +66,9 @@ function validEmail(email) { return typeof email==="string" && email.length<=254
 export default {
  async fetch(request,env) {
   const url=new URL(request.url); const headers=corsHeaders(request,env);
-  if(request.method==="OPTIONS") return new Response(null,{status:204,headers:{...headers,"access-control-allow-methods":"GET,POST,OPTIONS","access-control-allow-headers":"Content-Type, X-Workspace-ID"}});
+  if(request.method==="OPTIONS") return new Response(null,{status:allowedOrigin(request,env)?204:403,headers:{...headers,"access-control-allow-methods":"GET,POST,PUT,DELETE,OPTIONS","access-control-allow-headers":"Content-Type, X-Workspace-ID"}});
   try {
+   if(url.pathname.startsWith("/api/")) guardWrite(request,env);
    // PayPal one-time checkout: USD pricing, 30 days of access after verified capture.
    if(url.pathname==="/api/paypal/create-order" && request.method==="POST") {
     const user=await currentUser(request,env);
@@ -315,34 +316,40 @@ export default {
    if(url.pathname==="/api/health" && request.method==="GET") return json({ok:true,service:"OrbitDesk API",version:"0.1.0"});
    if(url.pathname==="/api/health/db" && request.method==="GET") {
     try {
-     await env.DB.prepare("SELECT id,email FROM users LIMIT 1").first();
-     await env.DB.prepare("SELECT id,user_id,token_hash,expires_at FROM user_sessions LIMIT 1").first();
-     return json({ok:true,database:"connected",tables:"users,user_sessions"});
+     await env.DB.prepare("SELECT 1").first();
+     return json({ok:true,database:"connected"});
     } catch(dbError) {
      console.error("OrbitDesk D1 diagnostic",dbError);
-     return json({ok:false,database:"error",error:String(dbError?.message||dbError).slice(0,180)},500);
+     return json({ok:false,database:"unavailable"},500);
     }
    }
    if(url.pathname==="/api/auth/register" && request.method==="POST") {
     if((await readSetting(env,"allow_registration","true"))!=="true") return json({error:"New registrations are temporarily disabled."},403,headers);
-    const body=await request.json(); const email=String(body.email||"").trim().toLowerCase(); const displayName=String(body.displayName||"").trim(); const password=String(body.password||"");
+    await takeRateLimit(request,env,"register",8,3600000);
+    const body=await readBoundedJson(request,8192); const email=String(body.email||"").trim().toLowerCase(); const displayName=String(body.displayName||"").trim(); const password=String(body.password||"");
     if(!validEmail(email)) return json({error:"Enter a valid email address."},400,headers);
     if(displayName.length<2||displayName.length>60) return json({error:"Name must be between 2 and 60 characters."},400,headers);
     if(password.length<10||password.length>128) return json({error:"Password must be between 10 and 128 characters."},400,headers);
     const existing=await env.DB.prepare("SELECT id FROM users WHERE email=?").bind(email).first();
     if(existing) return json({error:"An account with this email already exists."},409,headers);
-    const id=crypto.randomUUID(); const record=await passwordRecord(password);
-    await env.DB.prepare("INSERT INTO users (id,email,display_name,password_hash,password_salt,role,plan,status,created_at) VALUES (?,?,?,?,?,'user','free','active',?)").bind(id,email,displayName,record.hash,record.salt,Date.now()).run();
-    const token=random(32); await env.DB.prepare("INSERT INTO user_sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)").bind(crypto.randomUUID(),id,await sha(token),Date.now()+2592000000,Date.now()).run();
+    const id=crypto.randomUUID(); const record=await passwordRecord(password);const now=Date.now(),workspaceId=crypto.randomUUID(),token=random(32);
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO users (id,email,display_name,password_hash,password_salt,role,plan,status,created_at) VALUES (?,?,?,?,?,'user','free','active',?)").bind(id,email,displayName,record.hash,record.salt,now),
+      env.DB.prepare("INSERT INTO workspaces (id,owner_user_id,name,slug,created_at) VALUES (?,?,?,?,?)").bind(workspaceId,id,(displayName.slice(0,50)+" Workspace").slice(0,60),"ws-"+workspaceId.replace(/-/g,""),now),
+      env.DB.prepare("INSERT INTO workspace_members (workspace_id,user_id,role,created_at) VALUES (?,?,?,?)").bind(workspaceId,id,"owner",now),
+      env.DB.prepare("INSERT INTO user_sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)").bind(crypto.randomUUID(),id,await sha(token),now+2592000000,now)
+    ]);
     return json({user:{id,email,displayName,role:"user",plan:"free"}},201,{...headers,"set-cookie":cookie("od_session",token,2592000)});
    }
    if(url.pathname==="/api/auth/login" && request.method==="POST") {
-    const body=await request.json(); const email=String(body.email||"").trim().toLowerCase(); const password=String(body.password||"");
-    if(!validEmail(email)||!password) return json({error:"Invalid email or password."},400,headers);
+    await takeRateLimit(request,env,"login",30,900000);
+    const body=await readBoundedJson(request,8192); const email=String(body.email||"").trim().toLowerCase(); const password=String(body.password||"");
+    if(!validEmail(email)||!password||password.length>128) return json({error:"Invalid email or password."},400,headers);
+    await takeRateLimit(request,env,"login-account:"+email,10,900000);
     const user=await env.DB.prepare("SELECT id,email,display_name,password_hash,password_salt,role,plan,status FROM users WHERE email=?").bind(email).first();
     if(!user||user.status!=="active") return json({error:"Invalid email or password."},401,headers);
     const candidate=await hashPassword(password,fromB64(user.password_salt));
-    if(candidate!==user.password_hash) return json({error:"Invalid email or password."},401,headers);
+    if(!constantTimeEqual(candidate,user.password_hash)) return json({error:"Invalid email or password."},401,headers);
     const token=random(32); await env.DB.prepare("INSERT INTO user_sessions (id,user_id,token_hash,expires_at,created_at) VALUES (?,?,?,?,?)").bind(crypto.randomUUID(),user.id,await sha(token),Date.now()+2592000000,Date.now()).run();
     const master=await env.DB.prepare("SELECT 1 AS enabled FROM master_admins WHERE user_id=?").bind(user.id).first(); return json({user:{id:user.id,email:user.email,displayName:user.display_name,role:user.role,plan:user.plan,is_master_admin:!!master}},200,{...headers,"set-cookie":cookie("od_session",token,2592000)});
    }
@@ -370,14 +377,15 @@ export default {
    }
    if(url.pathname==="/api/account/password" && request.method==="POST") {
     const user=await currentUser(request,env); if(!user) return json({error:"Not signed in."},401,headers);
-    const body=await request.json(); const currentPassword=String(body.currentPassword||""); const newPassword=String(body.newPassword||"");
+    await takeRateLimit(request,env,"password:"+user.id,8,900000);
+    const body=await readBoundedJson(request,8192); const currentPassword=String(body.currentPassword||""); const newPassword=String(body.newPassword||"");
+    if(currentPassword.length>128)return json({error:"Current password is incorrect."},401,headers);
     if(newPassword.length<10||newPassword.length>128) return json({error:"New password must be between 10 and 128 characters."},400,headers);
     const record=await env.DB.prepare("SELECT password_hash,password_salt FROM users WHERE id=?").bind(user.id).first();
-    if(!record||await hashPassword(currentPassword,fromB64(record.password_salt))!==record.password_hash) return json({error:"Current password is incorrect."},401,headers);
+    if(!record||!constantTimeEqual(await hashPassword(currentPassword,fromB64(record.password_salt)),record.password_hash)) return json({error:"Current password is incorrect."},401,headers);
     const next=await passwordRecord(newPassword);
-    await env.DB.prepare("UPDATE users SET password_hash=?,password_salt=? WHERE id=?").bind(next.hash,next.salt,user.id).run();
     const token=getCookie(request,"od_session");
-    await env.DB.prepare("DELETE FROM user_sessions WHERE user_id=? AND token_hash<>?").bind(user.id,await sha(token||"")).run();
+    await env.DB.batch([env.DB.prepare("UPDATE users SET password_hash=?,password_salt=? WHERE id=?").bind(next.hash,next.salt,user.id),env.DB.prepare("DELETE FROM user_sessions WHERE user_id=? AND token_hash<>?").bind(user.id,await sha(token||""))]);
     return json({ok:true},200,headers);
    }
 
@@ -769,13 +777,18 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
    }
    if(url.pathname.match(/^\/api\/public\/forms\/[a-z0-9-]+\/submissions$/i)&&request.method==="POST"){
     const slug=url.pathname.split("/")[4].toLowerCase();
+    if(!/^[a-z0-9][a-z0-9-]{2,39}$/.test(slug))return json({error:"Form not found."},404,headers);
+    await takeRateLimit(request,env,"form-global",60,600000);
     const form=await env.DB.prepare("SELECT id,fields_json FROM forms WHERE slug=? COLLATE NOCASE AND status='published'").bind(slug).first();
     if(!form)return json({error:"This form is not accepting responses."},404,headers);
-    const body=await request.json();const answers=body?.answers;
+    await takeRateLimit(request,env,"form:"+form.id,12,600000);
+    const body=await readBoundedJson(request,32768);const answers=body?.answers;
     if(!answers||typeof answers!=="object"||Array.isArray(answers)||JSON.stringify(answers).length>20000)return json({error:"Invalid form response."},400,headers);
     const fields=JSON.parse(form.fields_json||"[]");
     for(const field of fields){const value=answers[field.id];const textValue=field.type==="checkbox"?(value===true?"yes":""):(Array.isArray(value)?value.join(","):String(value??"").trim());if(field.required&&!textValue)return json({error:"Please complete: "+field.label},400,headers);if(textValue.length>4000)return json({error:"One of your answers is too long."},400,headers);if(field.type==="email"&&textValue&&!validEmail(textValue))return json({error:"Enter a valid email address for "+field.label},400,headers);if(field.type==="select"&&textValue&&!field.options.includes(textValue))return json({error:"Invalid option for "+field.label},400,headers);}
-    await env.DB.prepare("INSERT INTO form_submissions (id,form_id,answers_json,submitted_at) VALUES (?,?,?,?)").bind(crypto.randomUUID(),form.id,JSON.stringify(answers),Date.now()).run();
+    const clean=Object.create(null);
+    for(const field of fields){const value=answers[field.id];if(field.type==="checkbox"){if(value!==undefined&&typeof value!=="boolean")return json({error:"Invalid checkbox response."},400,headers);clean[field.id]=value===true;}else{if(value!==undefined&&value!==null&&typeof value!=="string")return json({error:"Invalid answer format."},400,headers);clean[field.id]=String(value??"").trim();}}
+    await env.DB.prepare("INSERT INTO form_submissions (id,form_id,answers_json,submitted_at) VALUES (?,?,?,?)").bind(crypto.randomUUID(),form.id,JSON.stringify(clean),Date.now()).run();
     return json({ok:true,message:"Your response has been submitted."},201,headers);
    }
    if(url.pathname==="/api/products" && request.method==="GET") {
@@ -900,6 +913,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
    if(url.pathname.startsWith("/api/")) return json({error:"API endpoint not found."},404,headers);
    return env.ASSETS.fetch(request);
   } catch(error) {
+   if(error instanceof RequestError)return json({error:error.message},error.status,{...headers,...(error.retryAfter?{"retry-after":String(error.retryAfter)}:{})});
    console.error("OrbitDesk API error",error);
    return json({error:"Something went wrong. Please try again."},500,headers);
   }
