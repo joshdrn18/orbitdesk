@@ -4,14 +4,14 @@ export async function onRequest({ request, env, params }) {
   const username = String(params.username || "").toLowerCase();
   if (!/^[a-z0-9_]{3,24}$/.test(username)) return new Response("Profile not found.", {status:404});
   try {
-    const profile = await env.DB.prepare("SELECT id,user_id,username,display_name,bio,avatar_url,theme FROM bio_profiles WHERE username=? COLLATE NOCASE").bind(username).first();
+    const profile = await env.DB.prepare("SELECT id,user_id,username,display_name,bio,avatar_url,theme,workspace_id FROM bio_profiles WHERE username=? COLLATE NOCASE").bind(username).first();
     if (!profile) return new Response("Profile not found.", {status:404,headers:{"content-type":"text/plain; charset=utf-8"}});
     const result = await env.DB.prepare("SELECT id,title,url,icon,description,thumbnail_url FROM bio_links WHERE profile_id=? AND is_active=1 ORDER BY position ASC").bind(profile.id).all();
     const links = result.results || [];
-    try {
+    if(request.method==="GET")try {
       const referrer = request.headers.get("Referer") ? new URL(request.headers.get("Referer")).hostname : "";
-      await env.DB.prepare("INSERT INTO analytics_events (id,user_id,event_type,resource_type,resource_id,country,referrer,created_at) VALUES (?,?,?,?,?,?,?,?)")
-        .bind(crypto.randomUUID(),profile.user_id,"bio_view","bio_profile",profile.id,request.cf?.country||"Unknown",referrer,Date.now()).run();
+      await env.DB.prepare("INSERT INTO analytics_events (id,user_id,workspace_id,event_type,resource_type,resource_id,country,referrer,created_at) VALUES (?,?,?,?,?,?,?,?,?)")
+        .bind(crypto.randomUUID(),profile.user_id,profile.workspace_id,"bio_view","bio_profile",profile.id,request.cf?.country||"Unknown",referrer,Date.now()).run();
     } catch (trackingError) { console.error("Analytics tracking failed",trackingError); }
     const productResult = await env.DB.prepare("SELECT name,description,price_cents,currency,category,image_url FROM products WHERE user_id=? AND status='active' AND bio_enabled=1 ORDER BY updated_at DESC LIMIT 24").bind(profile.user_id).all();
     const products = productResult.results || [];

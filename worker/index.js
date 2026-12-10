@@ -847,7 +847,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
     const profile=await env.DB.prepare("SELECT id,username,display_name,bio,avatar_url,theme FROM bio_profiles WHERE user_id=?").bind(user.id).first();
     if(!profile) return json({profile:null,links:[]},200,headers);
-    const links=await env.DB.prepare("SELECT id,title,url,icon,description,thumbnail_url,position,is_active,clicks FROM bio_links WHERE profile_id=? ORDER BY position ASC").bind(profile.id).all();
+    const links=await env.DB.prepare("SELECT l.id,l.title,l.url,l.icon,l.description,l.thumbnail_url,l.position,l.is_active,(SELECT COUNT(*) FROM analytics_events e WHERE e.resource_type='bio_link' AND e.resource_id=l.id AND e.event_type='bio_click' AND e.user_id=?) AS clicks FROM bio_links l WHERE l.profile_id=? ORDER BY l.position ASC").bind(user.id,profile.id).all();
     return json({profile,links:links.results||[]},200,headers);
    }
    if(url.pathname==="/api/bio" && request.method==="PUT") {
@@ -872,23 +872,25 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
       if(!title||title.length>60||!validLink||linkUrl.length>2048) return json({error:"Each link needs a title and a valid http(s) URL."},400,headers);
       if(description.length>120) return json({error:"Link descriptions must be 120 characters or less."},400,headers);
       if(!validThumbnail||thumbnail.length>2048) return json({error:"Thumbnail must be a valid HTTPS image URL."},400,headers);
-      validatedLinks.push({id:String(item?.id||""),title,url:linkUrl,icon:String(item?.icon||"link").slice(0,24),description,thumbnail});
+      validatedLinks.push({id:String(item?.id||""),title,url:linkUrl,icon:String(item?.icon||"link").slice(0,24),description,thumbnail,active:item?.is_active===0||item?.is_active===false?0:item?.is_active===1||item?.is_active===true?1:null});
     }
-    const existing=await env.DB.prepare("SELECT id FROM bio_profiles WHERE user_id=?").bind(user.id).first();
+    const existing=await env.DB.prepare("SELECT id,workspace_id FROM bio_profiles WHERE user_id=?").bind(user.id).first();
+    const defaultWorkspace=await env.DB.prepare("SELECT id FROM workspaces WHERE owner_user_id=? ORDER BY created_at ASC LIMIT 1").bind(user.id).first();
+    const profileWorkspace=existing?.workspace_id||defaultWorkspace?.id||null;
     const conflict=await env.DB.prepare("SELECT id,user_id FROM bio_profiles WHERE username=? COLLATE NOCASE").bind(username).first();
     if(conflict && conflict.user_id!==user.id) return json({error:"That username is already taken."},409,headers);
     const now=Date.now(); const profileId=existing?.id||crypto.randomUUID();
-    const oldLinks=existing?((await env.DB.prepare("SELECT id,title,url FROM bio_links WHERE profile_id=? ORDER BY position").bind(profileId).all()).results||[]):[];
+    const oldLinks=existing?((await env.DB.prepare("SELECT id,title,url,is_active FROM bio_links WHERE profile_id=? ORDER BY position").bind(profileId).all()).results||[]):[];
     const available=new Map(oldLinks.map(row=>[row.id,row]));
-    const statements=[env.DB.prepare("INSERT INTO bio_profiles (id,user_id,username,display_name,bio,avatar_url,theme,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,bio=excluded.bio,avatar_url=excluded.avatar_url,theme=excluded.theme,updated_at=excluded.updated_at").bind(profileId,user.id,username,displayName,bio,avatarUrl,theme,now,now)];
+    const statements=[env.DB.prepare("INSERT INTO bio_profiles (id,user_id,username,display_name,bio,avatar_url,theme,created_at,updated_at,workspace_id) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,bio=excluded.bio,avatar_url=excluded.avatar_url,theme=excluded.theme,updated_at=excluded.updated_at,workspace_id=COALESCE(bio_profiles.workspace_id,excluded.workspace_id)").bind(profileId,user.id,username,displayName,bio,avatarUrl,theme,now,now,profileWorkspace)];
     for(let i=0;i<validatedLinks.length;i++){
       const item=validatedLinks[i];
       const match=available.get(item.id)||(!item.id?[...available.values()].find(row=>row.title===item.title&&row.url===item.url):null);
       if(match){
         available.delete(match.id);
-        statements.push(env.DB.prepare("UPDATE bio_links SET title=?,url=?,icon=?,description=?,thumbnail_url=?,position=?,is_active=1 WHERE id=? AND profile_id=?").bind(item.title,item.url,item.icon,item.description,item.thumbnail,i,match.id,profileId));
+        statements.push(env.DB.prepare("UPDATE bio_links SET title=?,url=?,icon=?,description=?,thumbnail_url=?,position=?,is_active=? WHERE id=? AND profile_id=?").bind(item.title,item.url,item.icon,item.description,item.thumbnail,i,item.active??match.is_active,match.id,profileId));
       }else{
-        statements.push(env.DB.prepare("INSERT INTO bio_links (id,profile_id,title,url,icon,description,thumbnail_url,position,is_active,created_at) VALUES (?,?,?,?,?,?,?,?,1,?)").bind(crypto.randomUUID(),profileId,item.title,item.url,item.icon,item.description,item.thumbnail,i,now));
+        statements.push(env.DB.prepare("INSERT INTO bio_links (id,profile_id,title,url,icon,description,thumbnail_url,position,is_active,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)").bind(crypto.randomUUID(),profileId,item.title,item.url,item.icon,item.description,item.thumbnail,i,item.active??1,now));
       }
     }
     for(const id of available.keys()) statements.push(env.DB.prepare("DELETE FROM bio_links WHERE id=? AND profile_id=?").bind(id,profileId));
