@@ -33,3 +33,5 @@ export async function takeRateLimit(request,env,scope,limit,windowMs,now=Date.no
  // Opportunistic bounded cleanup; never delete an active bucket.
  if(Math.random()<0.02)await env.DB.prepare("DELETE FROM request_rate_limits WHERE bucket_key IN (SELECT bucket_key FROM request_rate_limits WHERE expires_at<=? LIMIT 200)").bind(now).run();
 }
+
+export function isWebUrl(value,httpsOnly=false){if(typeof value!=="string"||value.length>2048||!/^(https?):\/\//i.test(value)||/[\r\n\t]/.test(value))return false;try{const url=new URL(value);return !!url.hostname&&!url.username&&!url.password&&(httpsOnly?url.protocol==="https:":["http:","https:"].includes(url.protocol));}catch{return false;}}

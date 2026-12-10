@@ -1,4 +1,4 @@
-import { allowedOrigin, guardWrite, readBoundedJson, constantTimeEqual, takeRateLimit, RequestError } from "./security.js";
+import { allowedOrigin, guardWrite, readBoundedJson, constantTimeEqual, takeRateLimit, RequestError, isWebUrl } from "./security.js";
 const json = (data, status = 200, headers = {}) => new Response(JSON.stringify(data), { status, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-content-type-options":"nosniff", "referrer-policy":"no-referrer", ...headers } });
 const corsHeaders = (request, env) => {
   const origin = request.headers.get("Origin");
@@ -656,7 +656,7 @@ export default {
     const workspace=await resolveWorkspace(request,env,user);if(!workspace)return json({error:"Workspace not found or access denied."},403,headers);
     const body=await request.json(); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const destination=String(body.destinationUrl||"").trim();
     if(title.length<2||title.length>80) return json({error:"Page title must be between 2 and 80 characters."},400,headers);
-    if(!/^https?:\/\//i.test(destination)||destination.length>2048) return json({error:"Enter a valid destination URL starting with http:// or https://."},400,headers);
+    if(!isWebUrl(destination)) return json({error:"Enter a valid destination URL starting with http:// or https://."},400,headers);
     const count=await env.DB.prepare("SELECT COUNT(*) AS total FROM pages WHERE user_id=? AND workspace_id=? AND status!='deleted'").bind(user.id,workspace.id).first();
     const plan=await env.DB.prepare("SELECT limits_json FROM plans WHERE id=?").bind(user.plan).first();
     const override=await env.DB.prepare("SELECT limits_json FROM user_limit_overrides WHERE user_id=?").bind(user.id).first();
@@ -685,7 +685,7 @@ export default {
     const body=await request.json(); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const destination=String(body.destinationUrl||"").trim(); const slug=String(body.slug||"").trim().toLowerCase();
     if(title.length<2||title.length>80) return json({error:"Page title must be between 2 and 80 characters."},400,headers);
     if(!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/.test(slug)) return json({error:"Custom link must be 3–40 characters and use only letters, numbers and single hyphens."},400,headers);
-    if(!/^https?:\/\//i.test(destination)||destination.length>2048) return json({error:"Enter a valid destination URL starting with http:// or https://."},400,headers);
+    if(!isWebUrl(destination)) return json({error:"Enter a valid destination URL starting with http:// or https://."},400,headers);
     const slugExists=await env.DB.prepare("SELECT id FROM pages WHERE slug=? AND id!=?").bind(slug,page.id).first();
     if(slugExists) return json({error:"That short link is already taken. Choose another one."},409,headers);
     await env.DB.prepare("UPDATE pages SET title=?,slug=?,description=?,destination_url=?,updated_at=? WHERE id=? AND user_id=? AND workspace_id=?").bind(title,slug,description,destination,Date.now(),page.id,user.id,workspace.id).run();
@@ -807,7 +807,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(description.length>2000||category.length>60) return json({error:"Description or category is too long."},400,headers);
     if(!Number.isInteger(price)||price<0||price>100000000000) return json({error:"Enter a valid product price."},400,headers);
     if(!["USD","MYR","IDR","SGD","EUR","GBP"].includes(currency)) return json({error:"Unsupported currency."},400,headers);
-    if(imageUrl && (!/^https:\/\//i.test(imageUrl)||imageUrl.length>2048)) return json({error:"Product image must be a valid HTTPS URL."},400,headers);
+    if(imageUrl && (!isWebUrl(imageUrl,true))) return json({error:"Product image must be a valid HTTPS URL."},400,headers);
     if(!["active","draft","archived"].includes(status)) return json({error:"Invalid product status."},400,headers);
     const count=await env.DB.prepare("SELECT COUNT(*) AS total FROM products WHERE user_id=? AND workspace_id=?").bind(user.id,workspace.id).first();
     const plan=await env.DB.prepare("SELECT limits_json FROM plans WHERE id=?").bind(user.plan).first();
@@ -830,7 +830,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(name.length<2||name.length>120||description.length>2000||category.length>60) return json({error:"Check product name, description and category."},400,headers);
     if(!Number.isInteger(price)||price<0||price>100000000000) return json({error:"Enter a valid product price."},400,headers);
     if(!["USD","MYR","IDR","SGD","EUR","GBP"].includes(currency)) return json({error:"Unsupported currency."},400,headers);
-    if(imageUrl && (!/^https:\/\//i.test(imageUrl)||imageUrl.length>2048)) return json({error:"Product image must be a valid HTTPS URL."},400,headers);
+    if(imageUrl && (!isWebUrl(imageUrl,true))) return json({error:"Product image must be a valid HTTPS URL."},400,headers);
     if(!["active","draft","archived"].includes(status)) return json({error:"Invalid product status."},400,headers);
     await env.DB.prepare("UPDATE products SET name=?,description=?,price_cents=?,currency=?,category=?,image_url=?,status=?,bio_enabled=?,store_enabled=?,updated_at=? WHERE id=? AND user_id=? AND workspace_id=?").bind(name,description,price,currency,category,imageUrl,status,body.bio_enabled?1:0,body.store_enabled?1:0,Date.now(),product.id,user.id,workspace.id).run();
     return json({ok:true},200,headers);
@@ -847,7 +847,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     const body=await request.json(); const slug=String(body.slug||"").trim().toLowerCase(); const storeName=String(body.store_name||"").trim(); const description=String(body.description||"").trim(); const logoUrl=String(body.logo_url||"").trim(); const theme=["midnight","light","rose"].includes(body.theme)?body.theme:"midnight";
     if(!/^[a-z0-9][a-z0-9-]{2,29}$/.test(slug)) return json({error:"Store URL must be 3–30 characters using letters, numbers and hyphens."},400,headers);
     if(storeName.length<2||storeName.length>60||description.length>240) return json({error:"Store name must be 2–60 characters and description up to 240 characters."},400,headers);
-    if(logoUrl && (!/^https:\/\//i.test(logoUrl)||logoUrl.length>2048)) return json({error:"Logo must be a valid HTTPS URL."},400,headers);
+    if(logoUrl && (!isWebUrl(logoUrl,true))) return json({error:"Logo must be a valid HTTPS URL."},400,headers);
     const conflict=await env.DB.prepare("SELECT user_id FROM product_stores WHERE slug=? COLLATE NOCASE").bind(slug).first();
     if(conflict&&conflict.user_id!==user.id) return json({error:"That store URL is already taken."},409,headers);
     const id=crypto.randomUUID(),now=Date.now();
@@ -873,7 +873,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(!/^[a-z0-9_]{3,24}$/.test(username)||["admin","api","login","register","settings","p","bio"].includes(username)) return json({error:"Username must be 3–24 characters (letters, numbers, underscore)."},400,headers);
     if(displayName.length<2||displayName.length>60) return json({error:"Display name must be 2–60 characters."},400,headers);
     if(bio.length>160) return json({error:"Bio must be 160 characters or less."},400,headers);
-    if(avatarUrl && (!/^https?:\/\//i.test(avatarUrl)||avatarUrl.length>2048)) return json({error:"Avatar must be a valid image URL."},400,headers);
+    if(avatarUrl && (!isWebUrl(avatarUrl))) return json({error:"Avatar must be a valid image URL."},400,headers);
     if(links.length>20) return json({error:"You can add up to 20 links."},400,headers);
     const validatedLinks=[];
     for(const item of links){
