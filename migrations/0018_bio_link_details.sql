@@ -1,0 +1,2 @@
+ALTER TABLE bio_links ADD COLUMN description TEXT NOT NULL DEFAULT '';
+ALTER TABLE bio_links ADD COLUMN thumbnail_url TEXT NOT NULL DEFAULT '';
