@@ -855,7 +855,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
     const body=await request.json(); const username=String(body.username||"").trim().toLowerCase();
     const displayName=String(body.displayName||"").trim(); const bio=String(body.bio||"").trim();
-    const avatarUrl=String(body.avatarUrl||"").trim(); const theme=["midnight","light","rose"].includes(body.theme)?body.theme:"midnight";
+    const avatarUrl=String(body.avatarUrl||"").trim(); const theme=["midnight","light","rose","aurora","cyber","matcha","sunset","mono"].includes(body.theme)?body.theme:"midnight";
     const links=Array.isArray(body.links)?body.links:[];
     if(!/^[a-z0-9_]{3,24}$/.test(username)||["admin","api","login","register","settings","p","bio"].includes(username)) return json({error:"Username must be 3–24 characters (letters, numbers, underscore)."},400,headers);
     if(displayName.length<2||displayName.length>60) return json({error:"Display name must be 2–60 characters."},400,headers);
