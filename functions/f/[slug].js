@@ -12,7 +12,7 @@ export async function onRequest({ request, env, params }) {
       let input='';
       if(field.type==="textarea")input='<textarea id="'+id+'" name="'+id+'" rows="4" '+required+'></textarea>';
       else if(field.type==="select")input='<select id="'+id+'" name="'+id+'" '+required+'><option value="">Choose an option</option>'+field.options.map(option=>'<option value="'+escapeHtml(option)+'">'+escapeHtml(option)+'</option>').join("")+'</select>';
-      else if(field.type==="checkbox")input='<label class="check"><input type="checkbox" id="'+id+'" name="'+id+'"><span>'+label+'</span></label>';
+      else if(field.type==="checkbox")input='<label class="check"><input type="checkbox" id="'+id+'" name="'+id+'" '+required+'><span>'+label+'</span></label>';
       else input='<input id="'+id+'" name="'+id+'" type="'+(field.type==="email"?'email':'text')+'" '+required+' maxlength="4000">';
       return '<div class="field"><label for="'+id+'">'+label+(field.required?' <em>*</em>':'')+'</label>'+input+'</div>';
     }).join("");

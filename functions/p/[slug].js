@@ -7,7 +7,7 @@ export async function onRequest({ request, env, params }) {
   }
 
   const slug = String(params.slug || "").toLowerCase();
-  if (!/^[a-z0-9]{1,32}$/.test(slug)) {
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/.test(slug)) {
     return new Response("Page not found.", { status: 404 });
   }
 
