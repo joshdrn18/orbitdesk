@@ -10,7 +10,7 @@ export function allowedOrigin(request,env){
 }
 export function guardWrite(request,env){
  if(["GET","HEAD","OPTIONS"].includes(request.method))return;
- if(!allowedOrigin(request,env)||(!request.headers.get("Origin")&&request.headers.get("Sec-Fetch-Site")==="cross-site"))throw new RequestError(403,"Request origin not allowed.");
+ if(!allowedOrigin(request,env)||request.headers.get("Sec-Fetch-Site")==="cross-site")throw new RequestError(403,"Request origin not allowed.");
 }
 export async function readBoundedJson(request,max){
  const contentType=request.headers.get("Content-Type")||"";

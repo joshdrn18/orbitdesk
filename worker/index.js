@@ -18,7 +18,7 @@ async function passwordRecord(password) { const salt=crypto.getRandomValues(new 
 function cookie(name,value,maxAge) { return `${name}=${value}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${maxAge}`; }
 function getCookie(request,name) { return (request.headers.get("Cookie")||"").split(";").map(v=>v.trim()).find(v=>v.startsWith(name+"="))?.slice(name.length+1); }
 async function currentUser(request,env) {
-  const token=getCookie(request,"od_session"); if(!token) return null;
+  const token=getCookie(request,"od_session"); if(!/^[A-Za-z0-9_-]{43}$/.test(token||"")) return null;
   const session=await env.DB.prepare("SELECT user_id, expires_at FROM user_sessions WHERE token_hash = ? AND expires_at > ?").bind(await sha(token),Date.now()).first();
   if(!session) return null;
   const user=await env.DB.prepare("SELECT id,email,display_name,role,plan FROM users WHERE id=? AND status='active'").bind(session.user_id).first();
@@ -313,10 +313,12 @@ export default {
     }
     return json({ok:true,verified:true,status:transactionStatus});
    }
-   if(url.pathname==="/api/health" && request.method==="GET") return json({ok:true,service:"OrbitDesk API",version:"0.1.0"});
+   if(url.pathname==="/api/health" && request.method==="GET") return json({ok:true,service:"OrbitDesk API",version:"2.0.0"});
    if(url.pathname==="/api/health/db" && request.method==="GET") {
     try {
-     await env.DB.prepare("SELECT 1").first();
+     await env.DB.prepare("SELECT id FROM users LIMIT 1").first();
+     await env.DB.prepare("SELECT id,icon FROM bio_links LIMIT 1").first();
+     await env.DB.prepare("SELECT bucket_key FROM request_rate_limits LIMIT 1").first();
      return json({ok:true,database:"connected"});
     } catch(dbError) {
      console.error("OrbitDesk D1 diagnostic",dbError);
@@ -370,7 +372,7 @@ export default {
    }
    if(url.pathname==="/api/account/profile" && request.method==="PUT") {
     const user=await currentUser(request,env); if(!user) return json({error:"Not signed in."},401,headers);
-    const body=await request.json(); const displayName=String(body.displayName||"").trim();
+    const body=await readBoundedJson(request,262144); const displayName=String(body.displayName||"").trim();
     if(displayName.length<2||displayName.length>60) return json({error:"Name must be between 2 and 60 characters."},400,headers);
     await env.DB.prepare("UPDATE users SET display_name=? WHERE id=?").bind(displayName,user.id).run();
     return json({ok:true,profile:{display_name:displayName}},200,headers);
@@ -516,7 +518,7 @@ export default {
      if(!target) return json({error:"User not found."},404,headers);
      const protectedOwner=await env.DB.prepare("SELECT 1 AS enabled FROM master_admins WHERE user_id=?").bind(targetId).first().catch(()=>null);
      if(protectedOwner && !admin.is_master_admin) return json({error:"Only the master admin can manage this account."},403,headers);
-     const body=await request.json();
+     const body=await readBoundedJson(request,262144);
      const nextStatus=body.status===undefined?target.status:String(body.status);
      const nextPlan=body.plan===undefined?target.plan:String(body.plan);
      if(!["active","suspended","banned"].includes(nextStatus)) return json({error:"Invalid account status."},400,headers);
@@ -546,7 +548,7 @@ export default {
     if(planMatch && request.method==="PATCH") {
      const plan=await env.DB.prepare("SELECT id FROM plans WHERE id=?").bind(planMatch[1]).first();
      if(!plan) return json({error:"Plan not found."},404,headers);
-     const body=await request.json();
+     const body=await readBoundedJson(request,262144);
      if(body.name!==undefined && (typeof body.name!=="string"||body.name.trim().length<2||body.name.length>40)) return json({error:"Plan name must be 2–40 characters."},400,headers);
      if(body.monthly_price_cents!==undefined && (!Number.isInteger(body.monthly_price_cents)||body.monthly_price_cents<0||body.monthly_price_cents>100000000)) return json({error:"Invalid plan price."},400,headers);
      if(body.limits!==undefined && (!body.limits||typeof body.limits!=="object"||Array.isArray(body.limits)||Object.values(body.limits).some(v=>!Number.isInteger(v)||v < -1||v>100000000))) return json({error:"Plan limits must be integer values."},400,headers);
@@ -562,7 +564,7 @@ export default {
     }
     const toolMatch=url.pathname.match(/^\/api\/admin\/tools\/([a-z_]+)$/);
     if(toolMatch && request.method==="PATCH") {
-     const body=await request.json();
+     const body=await readBoundedJson(request,262144);
      if(typeof body.enabled!=="boolean") return json({error:"enabled must be true or false."},400,headers);
      const result=await env.DB.prepare("UPDATE tool_settings SET enabled=?,updated_by=?,updated_at=? WHERE tool_key=?").bind(body.enabled?1:0,admin.id,Date.now(),toolMatch[1]).run();
      if(!result.meta?.changes) return json({error:"Tool not found."},404,headers);
@@ -574,7 +576,7 @@ export default {
      return json({settings:rows.results||[]},200,headers);
     }
     if(url.pathname==="/api/admin/settings" && request.method==="PUT") {
-     const body=await request.json();
+     const body=await readBoundedJson(request,262144);
      const allowed=["maintenance_mode","maintenance_message","allow_registration","announcement_enabled","announcement_message"];
      for(const key of allowed) if(body[key]!==undefined) {
       const value=String(body[key]);
@@ -593,7 +595,7 @@ export default {
      return json({announcements:rows.results||[]},200,headers);
     }
     if(url.pathname==="/api/admin/announcements" && request.method==="POST") {
-     const body=await request.json(); const title=String(body.title||"").trim(); const message=String(body.message||"").trim();
+     const body=await readBoundedJson(request,262144); const title=String(body.title||"").trim(); const message=String(body.message||"").trim();
      if(title.length<3||title.length>100||message.length<3||message.length>1000) return json({error:"Title must be 3–100 characters and message 3–1000 characters."},400,headers);
      const id=crypto.randomUUID();
      await env.DB.prepare("INSERT INTO announcements (id,title,message,is_active,created_by,created_at) VALUES (?,?,?,1,?,?)").bind(id,title,message,admin.id,Date.now()).run();
@@ -654,7 +656,7 @@ export default {
     if(!(await isToolEnabled(env,"pages"))) return json({error:"My Pages is temporarily disabled."},503,headers);
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
     const workspace=await resolveWorkspace(request,env,user);if(!workspace)return json({error:"Workspace not found or access denied."},403,headers);
-    const body=await request.json(); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const destination=String(body.destinationUrl||"").trim();
+    const body=await readBoundedJson(request,262144); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const destination=String(body.destinationUrl||"").trim();
     if(title.length<2||title.length>80) return json({error:"Page title must be between 2 and 80 characters."},400,headers);
     if(!isWebUrl(destination)) return json({error:"Enter a valid destination URL starting with http:// or https://."},400,headers);
     const count=await env.DB.prepare("SELECT COUNT(*) AS total FROM pages WHERE user_id=? AND workspace_id=? AND status!='deleted'").bind(user.id,workspace.id).first();
@@ -682,7 +684,7 @@ export default {
      await env.DB.prepare("UPDATE pages SET status='deleted',updated_at=? WHERE id=? AND user_id=? AND workspace_id=?").bind(Date.now(),page.id,user.id,workspace.id).run();
      return json({ok:true},200,headers);
     }
-    const body=await request.json(); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const destination=String(body.destinationUrl||"").trim(); const slug=String(body.slug||"").trim().toLowerCase();
+    const body=await readBoundedJson(request,262144); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const destination=String(body.destinationUrl||"").trim(); const slug=String(body.slug||"").trim().toLowerCase();
     if(title.length<2||title.length>80) return json({error:"Page title must be between 2 and 80 characters."},400,headers);
     if(!/^[a-z0-9](?:[a-z0-9-]{1,38}[a-z0-9])$/.test(slug)) return json({error:"Custom link must be 3–40 characters and use only letters, numbers and single hyphens."},400,headers);
     if(!isWebUrl(destination)) return json({error:"Enter a valid destination URL starting with http:// or https://."},400,headers);
@@ -703,7 +705,7 @@ export default {
      if(!(await isToolEnabled(env,"invoices"))) return json({error:"Invoices is temporarily disabled."},503,headers);
      const user=await currentUser(request,env);if(!user)return json({error:"Please sign in to continue."},401,headers);
      const workspace=await resolveWorkspace(request,env,user);if(!workspace)return json({error:"Workspace not found or access denied."},403,headers);
-     const body=await request.json();const invoiceNumber=String(body.invoice_number||"").trim().slice(0,40);const customerName=String(body.customer_name||"").trim();const customerEmail=String(body.customer_email||"").trim();const customerAddress=String(body.customer_address||"").trim();const issueDate=String(body.issue_date||"");const dueDate=String(body.due_date||"");const currency=String(body.currency||"USD").toUpperCase();const taxRate=Number(body.tax_rate||0);const notes=String(body.notes||"").trim();const status=String(body.status||"draft");const items=Array.isArray(body.items)?body.items:[];
+     const body=await readBoundedJson(request,262144);const invoiceNumber=String(body.invoice_number||"").trim().slice(0,40);const customerName=String(body.customer_name||"").trim();const customerEmail=String(body.customer_email||"").trim();const customerAddress=String(body.customer_address||"").trim();const issueDate=String(body.issue_date||"");const dueDate=String(body.due_date||"");const currency=String(body.currency||"USD").toUpperCase();const taxRate=Number(body.tax_rate||0);const notes=String(body.notes||"").trim();const status=String(body.status||"draft");const items=Array.isArray(body.items)?body.items:[];
      if(invoiceNumber.length<2||customerName.length<2||customerName.length>120||customerEmail.length>254||(customerEmail&&!validEmail(customerEmail))||customerAddress.length>1000||notes.length>2000)return json({error:"Check the invoice number and customer details."},400,headers);
      if(!/^\d{4}-\d{2}-\d{2}$/.test(issueDate)||(dueDate&&!/^\d{4}-\d{2}-\d{2}$/.test(dueDate)))return json({error:"Enter valid invoice and due dates."},400,headers);
      if(!["USD","MYR","IDR","SGD","EUR","GBP"].includes(currency)||!Number.isFinite(taxRate)||taxRate<0||taxRate>100||items.length<1||items.length>50||!["draft","sent","paid","overdue","cancelled"].includes(status))return json({error:"Add 1–50 valid items and check currency, tax and status."},400,headers);
@@ -722,7 +724,7 @@ export default {
      const workspace=await resolveWorkspace(request,env,user);if(!workspace)return json({error:"Workspace not found or access denied."},403,headers);
      const invoice=await env.DB.prepare("SELECT id FROM invoices WHERE id=? AND user_id=? AND workspace_id=?").bind(invoiceMatch[1],user.id,workspace.id).first();if(!invoice)return json({error:"Invoice not found."},404,headers);
      if(request.method==="DELETE"){await env.DB.prepare("DELETE FROM invoices WHERE id=? AND user_id=? AND workspace_id=?").bind(invoice.id,user.id,workspace.id).run();return json({ok:true},200,headers);}
-     const body=await request.json();const invoiceNumber=String(body.invoice_number||"").trim().slice(0,40);const customerName=String(body.customer_name||"").trim();const customerEmail=String(body.customer_email||"").trim();const customerAddress=String(body.customer_address||"").trim();const issueDate=String(body.issue_date||"");const dueDate=String(body.due_date||"");const currency=String(body.currency||"USD").toUpperCase();const taxRate=Number(body.tax_rate||0);const notes=String(body.notes||"").trim();const status=String(body.status||"draft");const items=Array.isArray(body.items)?body.items:[];
+     const body=await readBoundedJson(request,262144);const invoiceNumber=String(body.invoice_number||"").trim().slice(0,40);const customerName=String(body.customer_name||"").trim();const customerEmail=String(body.customer_email||"").trim();const customerAddress=String(body.customer_address||"").trim();const issueDate=String(body.issue_date||"");const dueDate=String(body.due_date||"");const currency=String(body.currency||"USD").toUpperCase();const taxRate=Number(body.tax_rate||0);const notes=String(body.notes||"").trim();const status=String(body.status||"draft");const items=Array.isArray(body.items)?body.items:[];
      if(invoiceNumber.length<2||customerName.length<2||customerName.length>120||customerEmail.length>254||(customerEmail&&!validEmail(customerEmail))||customerAddress.length>1000||notes.length>2000||!/^\d{4}-\d{2}-\d{2}$/.test(issueDate)||(dueDate&&!/^\d{4}-\d{2}-\d{2}$/.test(dueDate))||!["USD","MYR","IDR","SGD","EUR","GBP"].includes(currency)||!Number.isFinite(taxRate)||taxRate<0||taxRate>100||items.length<1||items.length>50||!["draft","sent","paid","overdue","cancelled"].includes(status))return json({error:"Check invoice details and add 1–50 valid items."},400,headers);
      let subtotal=0;const cleanItems=[];for(const item of items){const description=String(item.description||"").trim(),quantity=Number(item.quantity),unitPrice=Number(item.unit_price_cents);if(!description||description.length>180||!Number.isFinite(quantity)||quantity<=0||quantity>100000||!Number.isInteger(unitPrice)||unitPrice<0||unitPrice>100000000000)return json({error:"Check each item description, quantity and price."},400,headers);const line=Math.round(quantity*unitPrice);subtotal+=line;cleanItems.push({description,quantity,unitPrice,line});}
      const duplicate=await env.DB.prepare("SELECT id FROM invoices WHERE user_id=? AND workspace_id=? AND invoice_number=? COLLATE NOCASE AND id!=?").bind(user.id,workspace.id,invoiceNumber,invoice.id).first();if(duplicate)return json({error:"That invoice number already exists."},409,headers);
@@ -741,7 +743,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(!(await isToolEnabled(env,"forms"))) return json({error:"Forms is temporarily disabled."},503,headers);
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
     const workspace=await resolveWorkspace(request,env,user);if(!workspace)return json({error:"Workspace not found or access denied."},403,headers);
-    const body=await request.json(); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const slug=String(body.slug||"").trim().toLowerCase(); const fields=Array.isArray(body.fields)?body.fields:[]; const status=String(body.status||"draft");
+    const body=await readBoundedJson(request,262144); const title=String(body.title||"").trim(); const description=String(body.description||"").trim(); const slug=String(body.slug||"").trim().toLowerCase(); const fields=Array.isArray(body.fields)?body.fields:[]; const status=String(body.status||"draft");
     if(title.length<2||title.length>100||description.length>500) return json({error:"Form title must be 2–100 characters and description up to 500 characters."},400,headers);
     if(!/^[a-z0-9][a-z0-9-]{2,39}$/.test(slug)) return json({error:"Form URL must be 3–40 characters using letters, numbers and hyphens."},400,headers);
     if(fields.length>30||!["draft","published","closed"].includes(status)||(status==="published"&&fields.length===0)) return json({error:"Add at least one question before publishing. Forms can have up to 30 questions."},400,headers);
@@ -766,7 +768,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
      return json({submissions:(rows.results||[]).map(row=>({...row,answers:JSON.parse(row.answers_json||"{}")}))},200,headers);
     }
     if(!formMatch[2]&&request.method==="PUT"){
-     const body=await request.json();const title=String(body.title||"").trim();const description=String(body.description||"").trim();const slug=String(body.slug||"").trim().toLowerCase();const fields=Array.isArray(body.fields)?body.fields:[];const status=String(body.status||"draft");
+     const body=await readBoundedJson(request,262144);const title=String(body.title||"").trim();const description=String(body.description||"").trim();const slug=String(body.slug||"").trim().toLowerCase();const fields=Array.isArray(body.fields)?body.fields:[];const status=String(body.status||"draft");
      if(title.length<2||title.length>100||description.length>500||!/^[a-z0-9][a-z0-9-]{2,39}$/.test(slug)||fields.length>30||!["draft","published","closed"].includes(status)||(status==="published"&&fields.length===0))return json({error:"Add at least one question before publishing and check your form details."},400,headers);
      for(const field of fields){if(!field||!String(field.label||"").trim()||String(field.label).length>120||!["text","email","textarea","select","checkbox"].includes(field.type)||field.type==="select"&&(!Array.isArray(field.options)||field.options.length<1||field.options.length>20))return json({error:"Check your questions and options."},400,headers);}
      const conflict=await env.DB.prepare("SELECT id FROM forms WHERE slug=? COLLATE NOCASE AND id!=?").bind(slug,form.id).first();if(conflict)return json({error:"That form URL is already taken."},409,headers);
@@ -802,7 +804,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(!(await isToolEnabled(env,"products"))) return json({error:"Products is temporarily disabled."},503,headers);
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
     const workspace=await resolveWorkspace(request,env,user);if(!workspace)return json({error:"Workspace not found or access denied."},403,headers);
-    const body=await request.json(); const name=String(body.name||"").trim(); const description=String(body.description||"").trim(); const category=String(body.category||"").trim(); const imageUrl=String(body.image_url||"").trim(); const currency=String(body.currency||"USD").toUpperCase(); const price=Number(body.price_cents); const status=String(body.status||"active");
+    const body=await readBoundedJson(request,262144); const name=String(body.name||"").trim(); const description=String(body.description||"").trim(); const category=String(body.category||"").trim(); const imageUrl=String(body.image_url||"").trim(); const currency=String(body.currency||"USD").toUpperCase(); const price=Number(body.price_cents); const status=String(body.status||"active");
     if(name.length<2||name.length>120) return json({error:"Product name must be 2–120 characters."},400,headers);
     if(description.length>2000||category.length>60) return json({error:"Description or category is too long."},400,headers);
     if(!Number.isInteger(price)||price<0||price>100000000000) return json({error:"Enter a valid product price."},400,headers);
@@ -826,7 +828,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     const product=await env.DB.prepare("SELECT id FROM products WHERE id=? AND user_id=? AND workspace_id=?").bind(productMatch[1],user.id,workspace.id).first();
     if(!product) return json({error:"Product not found."},404,headers);
     if(request.method==="DELETE") { await env.DB.prepare("DELETE FROM products WHERE id=? AND user_id=? AND workspace_id=?").bind(product.id,user.id,workspace.id).run(); return json({ok:true},200,headers); }
-    const body=await request.json(); const name=String(body.name||"").trim(); const description=String(body.description||"").trim(); const category=String(body.category||"").trim(); const imageUrl=String(body.image_url||"").trim(); const currency=String(body.currency||"USD").toUpperCase(); const price=Number(body.price_cents); const status=String(body.status||"active");
+    const body=await readBoundedJson(request,262144); const name=String(body.name||"").trim(); const description=String(body.description||"").trim(); const category=String(body.category||"").trim(); const imageUrl=String(body.image_url||"").trim(); const currency=String(body.currency||"USD").toUpperCase(); const price=Number(body.price_cents); const status=String(body.status||"active");
     if(name.length<2||name.length>120||description.length>2000||category.length>60) return json({error:"Check product name, description and category."},400,headers);
     if(!Number.isInteger(price)||price<0||price>100000000000) return json({error:"Enter a valid product price."},400,headers);
     if(!["USD","MYR","IDR","SGD","EUR","GBP"].includes(currency)) return json({error:"Unsupported currency."},400,headers);
@@ -844,7 +846,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
    if(url.pathname==="/api/product-store" && request.method==="PUT") {
     if(!(await isToolEnabled(env,"products"))) return json({error:"Products is temporarily disabled."},503,headers);
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
-    const body=await request.json(); const slug=String(body.slug||"").trim().toLowerCase(); const storeName=String(body.store_name||"").trim(); const description=String(body.description||"").trim(); const logoUrl=String(body.logo_url||"").trim(); const theme=["midnight","light","rose"].includes(body.theme)?body.theme:"midnight";
+    const body=await readBoundedJson(request,262144); const slug=String(body.slug||"").trim().toLowerCase(); const storeName=String(body.store_name||"").trim(); const description=String(body.description||"").trim(); const logoUrl=String(body.logo_url||"").trim(); const theme=["midnight","light","rose"].includes(body.theme)?body.theme:"midnight";
     if(!/^[a-z0-9][a-z0-9-]{2,29}$/.test(slug)) return json({error:"Store URL must be 3–30 characters using letters, numbers and hyphens."},400,headers);
     if(storeName.length<2||storeName.length>60||description.length>240) return json({error:"Store name must be 2–60 characters and description up to 240 characters."},400,headers);
     if(logoUrl && (!isWebUrl(logoUrl,true))) return json({error:"Logo must be a valid HTTPS URL."},400,headers);
@@ -866,7 +868,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
    if(url.pathname==="/api/bio" && request.method==="PUT") {
     if(!(await isToolEnabled(env,"bio_pages"))) return json({error:"Bio Pages is temporarily disabled."},503,headers);
     const user=await currentUser(request,env); if(!user) return json({error:"Please sign in to continue."},401,headers);
-    const body=await request.json(); const username=String(body.username||"").trim().toLowerCase();
+    const body=await readBoundedJson(request,262144); const username=String(body.username||"").trim().toLowerCase();
     const displayName=String(body.displayName||"").trim(); const bio=String(body.bio||"").trim();
     const avatarUrl=String(body.avatarUrl||"").trim(); const theme=["midnight","light","rose","aurora","cyber","matcha","sunset","mono"].includes(body.theme)?body.theme:"midnight";
     const links=Array.isArray(body.links)?body.links:[];
@@ -874,14 +876,15 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(displayName.length<2||displayName.length>60) return json({error:"Display name must be 2–60 characters."},400,headers);
     if(bio.length>160) return json({error:"Bio must be 160 characters or less."},400,headers);
     if(avatarUrl && (!isWebUrl(avatarUrl))) return json({error:"Avatar must be a valid image URL."},400,headers);
-    if(links.length>20) return json({error:"You can add up to 20 links."},400,headers);
+    if(links.length>20) return json({error:"You can add up to 20 links and section blocks in total."},400,headers);
     const validatedLinks=[];
     for(const item of links){
       const title=String(item?.title||"").trim(); const linkUrl=String(item?.url||"").trim();
       const description=String(item?.description||"").trim(); const thumbnail=String(item?.thumbnail_url||"").trim();
+      if(item?.icon==="section"){if(!title||title.length>60||description.length>120)return json({error:"Section title is required (maximum 60 characters)."},400,headers);validatedLinks.push({id:String(item?.id||""),title,url:"",icon:"section",description,thumbnail:"",active:item?.is_active===0||item?.is_active===false?0:1});continue;}
       let validLink=false, validThumbnail=!thumbnail;
-      try{const u=new URL(linkUrl);validLink=["http:","https:"].includes(u.protocol)&&!!u.hostname&&!u.username&&!u.password;}catch{}
-      if(thumbnail){try{const u=new URL(thumbnail);validThumbnail=u.protocol==="https:"&&!!u.hostname&&!u.username&&!u.password;}catch{}}
+      try{const u=new URL(linkUrl);validLink=isWebUrl(linkUrl);}catch{}
+      if(thumbnail){try{const u=new URL(thumbnail);validThumbnail=isWebUrl(thumbnail,true);}catch{}}
       if(!title||title.length>60||!validLink||linkUrl.length>2048) return json({error:"Each link needs a title and a valid http(s) URL."},400,headers);
       if(description.length>120) return json({error:"Link descriptions must be 120 characters or less."},400,headers);
       if(!validThumbnail||thumbnail.length>2048) return json({error:"Thumbnail must be a valid HTTPS image URL."},400,headers);
@@ -893,12 +896,13 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     const conflict=await env.DB.prepare("SELECT id,user_id FROM bio_profiles WHERE username=? COLLATE NOCASE").bind(username).first();
     if(conflict && conflict.user_id!==user.id) return json({error:"That username is already taken."},409,headers);
     const now=Date.now(); const profileId=existing?.id||crypto.randomUUID();
-    const oldLinks=existing?((await env.DB.prepare("SELECT id,title,url,is_active FROM bio_links WHERE profile_id=? ORDER BY position").bind(profileId).all()).results||[]):[];
+    const oldLinks=existing?((await env.DB.prepare("SELECT id,title,url,is_active,icon FROM bio_links WHERE profile_id=? ORDER BY position").bind(profileId).all()).results||[]):[];
     const available=new Map(oldLinks.map(row=>[row.id,row]));
     const statements=[env.DB.prepare("INSERT INTO bio_profiles (id,user_id,username,display_name,bio,avatar_url,theme,created_at,updated_at,workspace_id) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,bio=excluded.bio,avatar_url=excluded.avatar_url,theme=excluded.theme,updated_at=excluded.updated_at,workspace_id=COALESCE(bio_profiles.workspace_id,excluded.workspace_id)").bind(profileId,user.id,username,displayName,bio,avatarUrl,theme,now,now,profileWorkspace)];
     for(let i=0;i<validatedLinks.length;i++){
       const item=validatedLinks[i];
       const match=available.get(item.id)||(!item.id?[...available.values()].find(row=>row.title===item.title&&row.url===item.url):null);
+      if(match && (match.icon==="section")!==(item.icon==="section")) return json({error:"Cannot change a saved link into a section or vice versa."},400,headers);
       if(match){
         available.delete(match.id);
         statements.push(env.DB.prepare("UPDATE bio_links SET title=?,url=?,icon=?,description=?,thumbnail_url=?,position=?,is_active=? WHERE id=? AND profile_id=?").bind(item.title,item.url,item.icon,item.description,item.thumbnail,i,item.active??match.is_active,match.id,profileId));
