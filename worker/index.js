@@ -876,7 +876,7 @@ if(url.pathname==="/api/forms" && request.method==="GET") {
     if(displayName.length<2||displayName.length>60) return json({error:"Display name must be 2–60 characters."},400,headers);
     if(bio.length>160) return json({error:"Bio must be 160 characters or less."},400,headers);
     if(avatarUrl && (!isWebUrl(avatarUrl))) return json({error:"Avatar must be a valid image URL."},400,headers);
-    if(links.length>20) return json({error:"You can add up to 20 links and section blocks in total."},400,headers);
+    if(links.length>24) return json({error:"You can add up to 24 links and section blocks in total."},400,headers);
     const validatedLinks=[];
     for(const item of links){
       const title=String(item?.title||"").trim(); const linkUrl=String(item?.url||"").trim();
