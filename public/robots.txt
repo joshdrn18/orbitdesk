@@ -1,0 +1,3 @@
+User-agent: *
+Disallow: /api/
+Sitemap: https://orbitdesk-443.pages.dev/sitemap.xml
